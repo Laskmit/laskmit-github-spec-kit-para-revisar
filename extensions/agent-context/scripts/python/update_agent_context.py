@@ -27,6 +27,12 @@ from pathlib import Path
 DEFAULT_START = "<!-- SPECKIT START -->"
 DEFAULT_END = "<!-- SPECKIT END -->"
 
+# Any SPECKIT marker comment (the outer managed-section markers or the
+# per-extension ``EXT:<id> START/END`` sub-markers). Instruction payloads that
+# embed one would collide with the find/replace in _upsert_section and strand
+# old content on disable/remove, so such payloads are rejected.
+_SPECKIT_MARKER_RE = re.compile(r"<!--\s*SPECKIT\b")
+
 
 def _err(message: str) -> None:
     print(message, file=sys.stderr)
@@ -201,7 +207,100 @@ def _resolve_plan_path(project_root: str) -> str:
     return plan_path
 
 
-def _build_section(marker_start: str, marker_end: str, plan_path: str) -> str:
+def _collect_extension_instruction_blocks(
+    project_root: str,
+    marker_start: str = DEFAULT_START,
+    marker_end: str = DEFAULT_END,
+) -> list[tuple[str, str]]:
+    """Collect always-on instruction blocks from installed + enabled extensions.
+
+    Implements the agent-context side of github/spec-kit#4200: an extension that
+    declares ``provides.instructions`` gets its rule block composed into the
+    managed section. Reads ``.specify/extensions/.registry`` and each extension's
+    manifest directly, with no dependency on the Specify CLI (mirrors this
+    extension's by-design independence). Returns ``(extension_id, content)`` in
+    deterministic id order. Each referenced file must resolve inside its own
+    extension directory; anything else is skipped. Fails closed on a
+    present-but-unreadable registry so unregistered directories are never
+    admitted as enabled extensions.
+    """
+    exts_dir = Path(project_root) / ".specify" / "extensions"
+    registry = exts_dir / ".registry"
+    if not registry.is_file():
+        return []
+    try:
+        import yaml
+    except ImportError:
+        return []
+    try:
+        with open(registry, "r", encoding="utf-8") as fh:
+            reg = json.load(fh)
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+        return []
+    if not isinstance(reg, dict) or not isinstance(reg.get("extensions"), dict):
+        return []
+
+    blocks: list[tuple[str, str]] = []
+    for ext_id in sorted(reg["extensions"]):
+        meta = reg["extensions"][ext_id]
+        if not isinstance(meta, dict) or not meta.get("enabled", True):
+            continue
+        manifest = exts_dir / ext_id / "extension.yml"
+        if not manifest.is_file():
+            continue
+        try:
+            with open(manifest, "r", encoding="utf-8") as fh:
+                data = yaml.safe_load(fh)
+        except Exception:
+            continue
+        provides = data.get("provides") if isinstance(data, dict) else None
+        instructions = provides.get("instructions") if isinstance(provides, dict) else None
+        if not isinstance(instructions, list):
+            continue
+        ext_root = (exts_dir / ext_id).resolve()
+        parts: list[str] = []
+        for entry in instructions:
+            if not isinstance(entry, dict):
+                continue
+            rel = entry.get("file")
+            if not isinstance(rel, str) or not rel.strip():
+                continue
+            if rel.startswith("/") or "\\" in rel or ".." in rel.split("/"):
+                continue
+            target = (ext_root / rel).resolve()
+            try:
+                target.relative_to(ext_root)
+            except ValueError:
+                continue
+            if not target.is_file():
+                continue
+            try:
+                text = target.read_text(encoding="utf-8").strip()
+            except (OSError, UnicodeDecodeError):
+                # Unreadable or non-UTF-8 file: skip this entry (fail closed)
+                # rather than crash the whole context refresh (#4200 review).
+                continue
+            if marker_start in text or marker_end in text or _SPECKIT_MARKER_RE.search(text):
+                # Payload embeds a managed-section marker; including it would
+                # corrupt _upsert_section's find/replace and strand old content
+                # on disable/remove. Skip it (fail closed) with a warning.
+                _err(
+                    f"agent-context: skipping instructions from '{ext_id}': "
+                    "content contains a managed section marker."
+                )
+                continue
+            parts.append(text)
+        if parts:
+            blocks.append((ext_id, "\n\n".join(parts)))
+    return blocks
+
+
+def _build_section(
+    marker_start: str,
+    marker_end: str,
+    plan_path: str,
+    extension_blocks: list[tuple[str, str]] | None = None,
+) -> str:
     lines = [
         marker_start,
         "For additional context about technologies to be used, project structure,",
@@ -209,8 +308,32 @@ def _build_section(marker_start: str, marker_end: str, plan_path: str) -> str:
     ]
     if plan_path:
         lines.append(f"at {plan_path}")
+    # Extension-contributed always-on instruction blocks, each in its own
+    # namespaced sub-block so multiple extensions coexist and each can be
+    # regenerated or dropped independently on the next update.
+    lines.extend(extension_blocks or [])
     lines.append(marker_end)
     return "\n".join(lines) + "\n"
+
+
+def _render_extension_block_lines(
+    project_root: str,
+    marker_start: str = DEFAULT_START,
+    marker_end: str = DEFAULT_END,
+) -> list[str]:
+    """Render the namespaced sub-block lines for all enabled extensions'
+    instruction blocks. Shared by _build_section and the --emit-extension-blocks
+    mode so the bash/PowerShell twins produce byte-identical output.
+    """
+    lines: list[str] = []
+    for ext_id, content in _collect_extension_instruction_blocks(
+        project_root, marker_start, marker_end
+    ):
+        lines.append("")
+        lines.append(f"<!-- SPECKIT EXT:{ext_id} START -->")
+        lines.append(content)
+        lines.append(f"<!-- SPECKIT EXT:{ext_id} END -->")
+    return lines
 
 
 def ensure_mdc_frontmatter(content: str) -> str:
@@ -298,6 +421,30 @@ def _upsert_section(
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     project_root = os.getcwd()
+
+    # --emit-extension-blocks: print only the composed extension instruction
+    # sub-block lines and exit. Used by the bash/PowerShell twins so all three
+    # produce identical output from this single implementation. Does not require
+    # the agent-context config (the twin already validated it before calling).
+    if "--emit-extension-blocks" in args:
+        # Twins forward their configured markers so collision-rejection uses the
+        # SAME markers the upsert will use (custom markers included), not just the
+        # defaults. Fall back to the defaults when a twin passes nothing.
+        def _opt(name: str, default: str) -> str:
+            if name in args:
+                i = args.index(name)
+                if i + 1 < len(args):
+                    return args[i + 1]
+            return default
+        marker_start = _opt("--marker-start", DEFAULT_START)
+        marker_end = _opt("--marker-end", DEFAULT_END)
+        block_lines = _render_extension_block_lines(project_root, marker_start, marker_end)
+        if block_lines:
+            # Write bytes with explicit \n so the bash/PowerShell twins receive
+            # identical separators regardless of OS text-mode newline translation.
+            sys.stdout.buffer.write("\n".join(block_lines).encode("utf-8"))
+        return 0
+
     ext_config = (
         f"{project_root}/.specify/extensions/agent-context/agent-context-config.yml"
     )
@@ -353,7 +500,8 @@ def main(argv: list[str] | None = None) -> int:
     if not plan_path:
         plan_path = _resolve_plan_path(project_root)
 
-    section = _build_section(marker_start, marker_end, plan_path)
+    extension_blocks = _render_extension_block_lines(project_root, marker_start, marker_end)
+    section = _build_section(marker_start, marker_end, plan_path, extension_blocks)
 
     for context_file in context_files:
         ctx_path = os.path.join(project_root, context_file)
